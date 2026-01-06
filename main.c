@@ -21,6 +21,53 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "main.h"
+#include <stdio.h>
+#include<stdlib.h>
+
+/* ===== ADC ===== */
+uint16_t adcBuffer[5];      // DMA ADC readings
+uint16_t black[5];
+uint16_t white[5];
+uint16_t threshold[5];
+#define BTN_PRESSED   (HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13) == GPIO_PIN_RESET)
+char msg[100];
+uint16_t norm[5];   // Normalized values: 0–1000
+int32_t line_position = 0;
+
+int16_t weights[51] = { -2000, -1000, 0, +1000, +2000 };
+
+
+int32_t center_offset = 0;
+uint8_t offset_calibrated = 0;
+
+static uint8_t center_locked = 0;
+
+
+uint8_t base_speed = 120;   // good starting value (≈55%)
+float Kp = 3.80f;
+float Ki = 0.00f;
+float Kd = 0.00f;
+
+static int32_t pid_last_error = 0;
+static int32_t pid_integral   = 0;
+
+#define LEFT_TRIM   0
+#define RIGHT_TRIM  6   // start with +5 to +10
+
+
+void pid_reset(void)
+{
+    pid_last_error = 0;
+    pid_integral   = 0;
+}
+
+
+/* USER CODE END PV */
+
+
+/* ===== UART ===== */
+
 
 /* USER CODE END Includes */
 
@@ -49,6 +96,12 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
+int __io_putchar(int ch)
+{
+    HAL_UART_Transmit(&huart2, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
+    return ch;
+}
+
 
 /* USER CODE END PV */
 
@@ -57,51 +110,184 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_USART2_UART_Init(void);
-static void MX_TIM3_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
+void calibrate_black(void);
+void calibrate_white(void);
+void compute_threshold(void);
+void wait_for_press(void);
+void wait_for_release(void);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-void Motor_Stop_A(void)
+void wait_for_press(void)
 {
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);
+    while (!BTN_PRESSED);
+    HAL_Delay(300);   // debounce
+}
+
+void wait_for_release(void)
+{
+    while (BTN_PRESSED);
+    HAL_Delay(300);
+}
+void calibrate_white(void)
+{
+    printf("\r\n=== WHITE CALIBRATION ===\r\n");
+    printf("Place robot on WHITE line\r\n");
+    printf("Hold button...\r\n");
+
+    wait_for_press();
+
+    for (int i = 0; i < 5; i++)
+        white[i] = adcBuffer[i];
+
+    printf("WHITE: ");
+    for (int i = 0; i < 5; i++)
+        printf("%4d ", white[i]);
+    printf("\r\n");
+
+    wait_for_release();
+}
+
+void compute_threshold(void)
+{
+    printf("\r\n=== THRESHOLDS ===\r\n");
+
+    for (int i = 0; i < 5; i++)
+    {
+        threshold[i] = (black[i] + white[i]) / 2;
+        printf("IR%d Threshold: %d\r\n", i + 1, threshold[i]);
+    }
+
+    printf("Calibration DONE ✔\r\n");
+}
+
+void calibrate_black(void)
+{
+    printf("\r\n=== BLACK CALIBRATION ===\r\n");
+    printf("Place robot on BLACK surface\r\n");
+    printf("Hold button...\r\n");
+
+    wait_for_press();
+
+    for (int i = 0; i < 5; i++)
+        black[i] = adcBuffer[i];
+
+    printf("BLACK: ");
+    for (int i = 0; i < 5; i++)
+        printf("%4d ", black[i]);
+    printf("\r\n");
+
+    wait_for_release();
+}
+
+void normalize_ir(void)
+{
+    for (int i = 0; i < 5; i++)
+    {
+        int32_t value = adcBuffer[i];
+
+        // Prevent division by zero
+        if (white[i] <= black[i])
+        {
+            norm[i] = 0;
+            continue;
+        }
+
+        // Normalization formula
+        value = (value - black[i]) * 1000;
+        value = value / (white[i] - black[i]);
+
+        // Clamp to 0–1000
+        if (value < 0)
+            value = 0;
+        else if (value > 1000)
+            value = 1000;
+
+        norm[i] = (uint16_t)value;
+    }
+}
+
+uint8_t line_present(void)
+{
+    uint32_t sum = 0;
+    for (int i = 0; i < 5; i++)
+        sum += norm[i];
+
+    return (sum > 200);   // tweak if needed
+}
+
+
+int32_t compute_position(void)
+{
+    int32_t numerator = 0;
+    int32_t denominator = 0;
+
+    for (int i = 0; i < 5; i++)
+    {
+        numerator   += (int32_t)norm[i] * weights[i];
+        denominator += norm[i];
+    }
+
+    // Line lost condition
+    if (denominator == 0)
+        return 0;
+
+    return numerator / denominator;
+}
+
+int32_t pid_compute(int32_t error)
+{
+    static int32_t last_error = 0;
+    static int32_t integral = 0;
+
+    int32_t P = (int32_t)(Kp * error);
+
+    integral += error;
+    if (integral > 2000) integral = 2000;
+    if (integral < -2000) integral = -2000;
+
+    int32_t I = (int32_t)(Ki * integral);
+    int32_t D = (int32_t)(Kd * (error - last_error));
+
+    last_error = error;
+
+    return P + I + D;
+}
+void set_motor_pwm(uint8_t left, uint8_t right)
+{
+    // LEFT motor
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, left);
     __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 0);
-}
 
-void Motor_Forward_A(uint8_t speed)
-{
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, speed);
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, 0);
-}
-
-void Motor_Reverse_A(uint8_t speed)
-{
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, speed);
-}
-
-void Motor_Stop_B(void)
-{
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 0);
+    // RIGHT motor
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, right);
     __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 0);
 }
-
-void Motor_Forward_B(uint8_t speed)
+void update_center_offset(int32_t raw_pos)
 {
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, speed);
+    static int32_t offset_acc = 0;
+    static uint16_t sample_count = 0;
 
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, 0);
+    // Update only when confidently centered
+    if (norm[2] > 700 && labs(raw_pos) < 250)
+    {
+        offset_acc += raw_pos;
+        sample_count++;
+
+        // Learn offset from stable samples
+        if (sample_count >= 100)
+        {
+            center_offset = offset_acc / sample_count;
+        }
+    }
 }
 
-void Motor_Reverse_B(uint8_t speed)
-{
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 0);
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_4, speed);
-}
 
 /* USER CODE END 0 */
 
@@ -113,15 +299,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-	 HAL_Init();
-	 SystemClock_Config();
-	 MX_GPIO_Init();
-	 MX_TIM2_Init();
 
-	 HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
-	 HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
-	 HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
-	 HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -130,6 +308,7 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
+
 
   /* USER CODE END Init */
 
@@ -144,10 +323,23 @@ int main(void)
   MX_GPIO_Init();
   MX_DMA_Init();
   MX_USART2_UART_Init();
-  MX_TIM3_Init();
   MX_ADC1_Init();
   MX_TIM2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_4);
+
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adcBuffer, 5);
+
+  printf("\r\nIR SENSOR CALIBRATION START\r\n");
+
+  calibrate_black();
+  calibrate_white();
+  compute_threshold();
+
 
   /* USER CODE END 2 */
 
@@ -155,32 +347,68 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    /* USER CODE END WHILE */
-	  Motor_Forward_A(250);
-	  Motor_Forward_B(250);// ~50% duty cycle
-	  HAL_Delay(2000);
+      /* 1. Read sensors */
+      normalize_ir();
 
-	  Motor_Stop_A();
-	  Motor_Stop_B();
-	  HAL_Delay(1000);
+      /* 2. Compute position */
+      int32_t raw_pos = compute_position();
 
-	  Motor_Forward_A(100);
-	  Motor_Forward_B(150);// ~78% duty cycle
-	  HAL_Delay(11000);
+      /* 3. Center lock with hysteresis */
+      if (center_locked)
+      {
+          raw_pos = 0;
+          if (norm[2] < 500)
+              center_locked = 0;
+      }
+      else
+      {
+          if (norm[2] > 800)
+          {
+              center_locked = 1;
+              raw_pos = 0;
+          }
+      }
 
-	  Motor_Stop_A();
-	  Motor_Stop_B();
-	  HAL_Delay(1000);
+      /* 4. Line lost handling */
+      if (!line_present())
+      {
+          set_motor_pwm(0, 0);
+          pid_reset();
+          HAL_Delay(20);
+          continue;
+      }
 
-	  Motor_Forward_A(180);
-	  Motor_Reverse_B(180);
-	  HAL_Delay(2000);
+      /* 5. PID (SIGN IS IMPORTANT) */
+      int32_t correction = -pid_compute(raw_pos);
 
-	  Motor_Stop_A();
-	  Motor_Stop_B();
-	  HAL_Delay(1000);
-    /* USER CODE BEGIN 3 */
+      /* 6. Clamp correction */
+      if (correction > 50)  correction = 50;
+      if (correction < -50) correction = -50;
+
+
+      /* 7. Motor mixing */
+      int32_t left  = base_speed - correction;
+      int32_t right = base_speed + correction;
+
+      left  += LEFT_TRIM;
+      right += RIGHT_TRIM;
+
+      if (left  > 255) left  = 255;
+      if (left  < 0)   left  = 0;
+      if (right > 255) right = 255;
+      if (right < 0)   right = 0;
+
+      set_motor_pwm((uint8_t)left, (uint8_t)right);
+
+      /* 8. Debug (keep initially) */
+      printf("POS:%ld C:%ld L:%ld R:%ld\r\n",
+             raw_pos, correction, left, right);
+
+      HAL_Delay(5);
   }
+
+
+
   /* USER CODE END 3 */
 }
 
@@ -393,7 +621,7 @@ static void MX_TIM3_Init(void)
 
   /* USER CODE END TIM3_Init 1 */
   htim3.Instance = TIM3;
-  htim3.Init.Prescaler = 72-1;
+  htim3.Init.Prescaler = 0;
   htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim3.Init.Period = 65535;
   htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
@@ -498,11 +726,11 @@ static void MX_GPIO_Init(void)
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOC, RED_Pin|GREEN_Pin|BLUE_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pin : B1_Pin */
-  GPIO_InitStruct.Pin = B1_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+  /*Configure GPIO pin : PC13 */
+  GPIO_InitStruct.Pin = GPIO_PIN_13;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(B1_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pins : Electromagnet_Pin LD2_Pin */
   GPIO_InitStruct.Pin = Electromagnet_Pin|LD2_Pin;
@@ -525,15 +753,11 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : Box_Pin */
-  GPIO_InitStruct.Pin = Box_Pin;
+  /*Configure GPIO pin : Box_detect_Pin */
+  GPIO_InitStruct.Pin = Box_detect_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(Box_GPIO_Port, &GPIO_InitStruct);
-
-  /* EXTI interrupt init*/
-  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+  HAL_GPIO_Init(Box_detect_GPIO_Port, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
